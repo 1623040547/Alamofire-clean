@@ -1,5 +1,5 @@
 //
-//  SessionManagerTests.swift
+//  SessionTests.swift
 //
 //  Copyright (c) 2014-2018 Alamofire Software Foundation (http://alamofire.org/)
 //
@@ -26,7 +26,7 @@
 import Foundation
 import XCTest
 
-class SessionManagerTestCase: BaseTestCase {
+class SessionTestCase: BaseTestCase {
 
     // MARK: Helper Types
 
@@ -39,13 +39,17 @@ class SessionManagerTestCase: BaseTestCase {
             self.throwsError = throwsError
         }
 
-        func adapt(_ urlRequest: URLRequest) throws -> URLRequest {
-            guard !throwsError else { throw AFError.invalidURL(url: "") }
+        func adapt(_ urlRequest: URLRequest, completion: @escaping (Result<URLRequest>) -> Void) {
+            let result: Result<URLRequest> = Result {
+                guard !throwsError else { throw AFError.invalidURL(url: "") }
 
-            var urlRequest = urlRequest
-            urlRequest.httpMethod = method.rawValue
+                var urlRequest = urlRequest
+                urlRequest.httpMethod = method.rawValue
 
-            return urlRequest
+                return urlRequest
+            }
+
+            completion(result)
         }
     }
 
@@ -57,26 +61,28 @@ class SessionManagerTestCase: BaseTestCase {
         var shouldApplyAuthorizationHeader = false
         var throwsErrorOnSecondAdapt = false
 
-        func adapt(_ urlRequest: URLRequest) throws -> URLRequest {
-            if throwsErrorOnSecondAdapt && adaptedCount == 1 {
-                throwsErrorOnSecondAdapt = false
-                throw AFError.invalidURL(url: "")
-            }
-
-            var urlRequest = urlRequest
-
-            adaptedCount += 1
-
-            if shouldApplyAuthorizationHeader && adaptedCount > 1 {
-                if let header = Request.authorizationHeader(user: "user", password: "password") {
-                    urlRequest.setValue(header.value, forHTTPHeaderField: header.key)
+        func adapt(_ urlRequest: URLRequest, completion: @escaping (Result<URLRequest>) -> Void) {
+            let result: Result<URLRequest> = Result {
+                if throwsErrorOnSecondAdapt && adaptedCount == 1 {
+                    throwsErrorOnSecondAdapt = false
+                    throw AFError.invalidURL(url: "")
                 }
+
+                var urlRequest = urlRequest
+
+                adaptedCount += 1
+
+                if shouldApplyAuthorizationHeader && adaptedCount > 1 {
+                    urlRequest.httpHeaders.update(.authorization(username: "user", password: "password"))
+                }
+
+                return urlRequest
             }
 
-            return urlRequest
+            completion(result)
         }
 
-        func should(_ manager: SessionManager, retry request: Request, with error: Error, completion: @escaping RequestRetryCompletion) {
+        func should(_ manager: Session, retry request: Request, with error: Error, completion: @escaping RequestRetryCompletion) {
             retryCount += 1
             retryErrors.append(error)
 
@@ -93,15 +99,19 @@ class SessionManagerTestCase: BaseTestCase {
         var retryCount = 0
         var retryErrors: [Error] = []
 
-        func adapt(_ urlRequest: URLRequest) throws -> URLRequest {
-            adaptedCount += 1
+        func adapt(_ urlRequest: URLRequest, completion: @escaping (Result<URLRequest>) -> Void) {
+            let result: Result<URLRequest> = Result {
+                adaptedCount += 1
 
-            if adaptedCount == 1 { throw AFError.invalidURL(url: "") }
+                if adaptedCount == 1 { throw AFError.invalidURL(url: "") }
 
-            return urlRequest
+                return urlRequest
+            }
+
+            completion(result)
         }
 
-        func should(_ manager: SessionManager, retry request: Request, with error: Error, completion: @escaping RequestRetryCompletion) {
+        func should(_ manager: Session, retry request: Request, with error: Error, completion: @escaping RequestRetryCompletion) {
             retryCount += 1
             retryErrors.append(error)
 
@@ -113,110 +123,77 @@ class SessionManagerTestCase: BaseTestCase {
 
     func testInitializerWithDefaultArguments() {
         // Given, When
-        let manager = SessionManager()
+        let manager = Session()
 
         // Then
         XCTAssertNotNil(manager.session.delegate, "session delegate should not be nil")
         XCTAssertTrue(manager.delegate === manager.session.delegate, "manager delegate should equal session delegate")
-        XCTAssertNil(manager.session.serverTrustPolicyManager, "session server trust policy manager should be nil")
+        XCTAssertNil(manager.serverTrustManager, "session server trust policy manager should be nil")
     }
 
     func testInitializerWithSpecifiedArguments() {
         // Given
         let configuration = URLSessionConfiguration.default
         let delegate = SessionDelegate()
-        let serverTrustPolicyManager = ServerTrustPolicyManager(policies: [:])
+        let serverTrustManager = ServerTrustManager(evaluators: [:])
 
         // When
-        let manager = SessionManager(
-            configuration: configuration,
-            delegate: delegate,
-            serverTrustPolicyManager: serverTrustPolicyManager
-        )
+        let manager = Session(configuration: configuration,
+                                     delegate: delegate,
+                                     serverTrustManager: serverTrustManager)
 
         // Then
         XCTAssertNotNil(manager.session.delegate, "session delegate should not be nil")
         XCTAssertTrue(manager.delegate === manager.session.delegate, "manager delegate should equal session delegate")
-        XCTAssertNotNil(manager.session.serverTrustPolicyManager, "session server trust policy manager should not be nil")
+        XCTAssertNotNil(manager.serverTrustManager, "session server trust policy manager should not be nil")
     }
 
-    func testThatFailableInitializerSucceedsWithDefaultArguments() {
+    func testThatSessionInitializerSucceedsWithDefaultArguments() {
         // Given
         let delegate = SessionDelegate()
+        let underlyingQueue = DispatchQueue(label: "underlyingQueue")
         let session: URLSession = {
             let configuration = URLSessionConfiguration.default
-            return URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+            let queue = OperationQueue(underlyingQueue: underlyingQueue, name: "delegateQueue")
+            return URLSession(configuration: configuration, delegate: delegate, delegateQueue: queue)
         }()
 
         // When
-        let manager = SessionManager(session: session, delegate: delegate)
+        let manager = Session(session: session, delegate: delegate, rootQueue: underlyingQueue)
 
         // Then
-        if let manager = manager {
-            XCTAssertTrue(manager.delegate === manager.session.delegate, "manager delegate should equal session delegate")
-            XCTAssertNil(manager.session.serverTrustPolicyManager, "session server trust policy manager should be nil")
-        } else {
-            XCTFail("manager should not be nil")
-        }
+        XCTAssertTrue(manager.delegate === manager.session.delegate, "manager delegate should equal session delegate")
+        XCTAssertNil(manager.serverTrustManager, "session server trust policy manager should be nil")
     }
 
-    func testThatFailableInitializerSucceedsWithSpecifiedArguments() {
+    func testThatSessionInitializerSucceedsWithSpecifiedArguments() {
         // Given
         let delegate = SessionDelegate()
+        let underlyingQueue = DispatchQueue(label: "underlyingQueue")
         let session: URLSession = {
             let configuration = URLSessionConfiguration.default
-            return URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+            let queue = OperationQueue(underlyingQueue: underlyingQueue, name: "delegateQueue")
+            return URLSession(configuration: configuration, delegate: delegate, delegateQueue: queue)
         }()
 
-        let serverTrustPolicyManager = ServerTrustPolicyManager(policies: [:])
+        let serverTrustManager = ServerTrustManager(evaluators: [:])
 
         // When
-        let manager = SessionManager(session: session, delegate: delegate, serverTrustPolicyManager: serverTrustPolicyManager)
+        let manager = Session(session: session,
+                                     delegate: delegate,
+                                     rootQueue: underlyingQueue,
+                                     serverTrustManager: serverTrustManager)
 
         // Then
-        if let manager = manager {
-            XCTAssertTrue(manager.delegate === manager.session.delegate, "manager delegate should equal session delegate")
-            XCTAssertNotNil(manager.session.serverTrustPolicyManager, "session server trust policy manager should not be nil")
-        } else {
-            XCTFail("manager should not be nil")
-        }
-    }
-
-    func testThatFailableInitializerFailsWithWhenDelegateDoesNotEqualSessionDelegate() {
-        // Given
-        let delegate = SessionDelegate()
-        let session: URLSession = {
-            let configuration = URLSessionConfiguration.default
-            return URLSession(configuration: configuration, delegate: SessionDelegate(), delegateQueue: nil)
-        }()
-
-        // When
-        let manager = SessionManager(session: session, delegate: delegate)
-
-        // Then
-        XCTAssertNil(manager, "manager should be nil")
-    }
-
-    func testThatFailableInitializerFailsWhenSessionDelegateIsNil() {
-        // Given
-        let delegate = SessionDelegate()
-        let session: URLSession = {
-            let configuration = URLSessionConfiguration.default
-            return URLSession(configuration: configuration, delegate: nil, delegateQueue: nil)
-        }()
-
-        // When
-        let manager = SessionManager(session: session, delegate: delegate)
-
-        // Then
-        XCTAssertNil(manager, "manager should be nil")
+        XCTAssertTrue(manager.delegate === manager.session.delegate, "manager delegate should equal session delegate")
+        XCTAssertNotNil(manager.serverTrustManager, "session server trust policy manager should not be nil")
     }
 
     // MARK: Tests - Default HTTP Headers
 
     func testDefaultUserAgentHeader() {
         // Given, When
-        let userAgent = SessionManager.defaultHTTPHeaders["User-Agent"]
+        let userAgent = HTTPHeaders.default["User-Agent"]
 
         // Then
         let osNameVersion: String = {
@@ -231,7 +208,7 @@ class SessionManagerTestCase: BaseTestCase {
                 #elseif os(tvOS)
                     return "tvOS"
                 #elseif os(macOS)
-                    return "OS X"
+                    return "macOS"
                 #elseif os(Linux)
                     return "Linux"
                 #else
@@ -244,7 +221,7 @@ class SessionManagerTestCase: BaseTestCase {
 
         let alamofireVersion: String = {
             guard
-                let afInfo = Bundle(for: SessionManager.self).infoDictionary,
+                let afInfo = Bundle(for: Session.self).infoDictionary,
                 let build = afInfo["CFBundleShortVersionString"]
             else { return "Unknown" }
 
@@ -255,12 +232,54 @@ class SessionManagerTestCase: BaseTestCase {
         XCTAssertEqual(userAgent, expectedUserAgent)
     }
 
+    // MARK: Tests - Supported Accept-Encodings
+
+    func testDefaultAcceptEncodingSupportsAppropriateEncodingsOnAppropriateSystems() {
+        // Given
+        let brotliURL = URL(string: "https://httpbin.org/brotli")!
+        let gzipURL = URL(string: "https://httpbin.org/gzip")!
+        let deflateURL = URL(string: "https://httpbin.org/deflate")!
+        let brotliExpectation = expectation(description: "brotli request should complete")
+        let gzipExpectation = expectation(description: "gzip request should complete")
+        let deflateExpectation = expectation(description: "deflate request should complete")
+        var brotliResponse: DataResponse<Any>?
+        var gzipResponse: DataResponse<Any>?
+        var deflateResponse: DataResponse<Any>?
+
+        // When
+        AF.request(brotliURL).responseJSON { (response) in
+            brotliResponse = response
+            brotliExpectation.fulfill()
+        }
+
+        AF.request(gzipURL).responseJSON { (response) in
+            gzipResponse = response
+            gzipExpectation.fulfill()
+        }
+
+        AF.request(deflateURL).responseJSON { (response) in
+            deflateResponse = response
+            deflateExpectation.fulfill()
+        }
+
+        waitForExpectations(timeout: timeout, handler: nil)
+
+        // Then
+        if #available(iOS 11.0, macOS 10.13, tvOS 11.0, watchOS 4.0, *) {
+            XCTAssertTrue(brotliResponse?.result.isSuccess == true)
+        } else {
+            XCTAssertTrue(brotliResponse?.result.isFailure == true)
+        }
+
+        XCTAssertTrue(gzipResponse?.result.isSuccess == true)
+        XCTAssertTrue(deflateResponse?.result.isSuccess == true)
+    }
+
     // MARK: Tests - Start Requests Immediately
 
     func testSetStartRequestsImmediatelyToFalseAndResumeRequest() {
         // Given
-        let manager = SessionManager()
-        manager.startRequestsImmediately = false
+        let manager = Session(startRequestsImmediately: false)
 
         let url = URL(string: "https://httpbin.org/get")!
         let urlRequest = URLRequest(url: url)
@@ -284,12 +303,111 @@ class SessionManagerTestCase: BaseTestCase {
         XCTAssertTrue(response?.statusCode == 200, "response status code should be 200")
     }
 
+    func testSetStartRequestsImmediatelyToFalseAndCancelledCallsResponseHandlers() {
+        // Given
+        let manager = Session(startRequestsImmediately: false)
+
+        let url = URL(string: "https://httpbin.org/get")!
+        let urlRequest = URLRequest(url: url)
+
+        let expectation = self.expectation(description: "\(url)")
+
+        var response: DataResponse<Data?>?
+
+        // When
+        let request = manager.request(urlRequest)
+            .cancel()
+            .response { resp in
+                response = resp
+                expectation.fulfill()
+            }
+
+        waitForExpectations(timeout: timeout, handler: nil)
+
+        // Then
+        XCTAssertNotNil(response, "response should not be nil")
+        XCTAssertTrue(request.isCancelled)
+        XCTAssertTrue((request.task == nil) || (request.task?.state == .canceling || request.task?.state == .completed))
+        guard let error = request.error?.asAFError, case .explicitlyCancelled = error else {
+            XCTFail("Request should have an .explicitlyCancelled error.")
+            return
+        }
+    }
+
+    func testSetStartRequestsImmediatelyToFalseAndResumeThenCancelRequestHasCorrectOutput() {
+        // Given
+        let manager = Session(startRequestsImmediately: false)
+
+        let url = URL(string: "https://httpbin.org/get")!
+        let urlRequest = URLRequest(url: url)
+
+        let expectation = self.expectation(description: "\(url)")
+
+        var response: DataResponse<Data?>?
+
+        // When
+        let request = manager.request(urlRequest)
+            .resume()
+            .cancel()
+            .response { resp in
+                response = resp
+                expectation.fulfill()
+            }
+
+
+        waitForExpectations(timeout: timeout, handler: nil)
+
+        // Then
+        XCTAssertNotNil(response, "response should not be nil")
+        XCTAssertTrue(request.isCancelled)
+        XCTAssertTrue((request.task == nil) || (request.task?.state == .canceling || request.task?.state == .completed))
+        guard let error = request.error?.asAFError, case .explicitlyCancelled = error else {
+            XCTFail("Request should have an .explicitlyCancelled error.")
+            return
+        }
+    }
+
+    func testSetStartRequestsImmediatelyToFalseAndCancelThenResumeRequestDoesntCreateTaskAndStaysCancelled() {
+        // Given
+        let manager = Session(startRequestsImmediately: false)
+
+        let url = URL(string: "https://httpbin.org/get")!
+        let urlRequest = URLRequest(url: url)
+
+        let expectation = self.expectation(description: "\(url)")
+
+        var response: DataResponse<Data?>?
+
+        // When
+        let request = manager.request(urlRequest)
+            .cancel()
+            .resume()
+            .response { resp in
+                response = resp
+                expectation.fulfill()
+            }
+
+
+        waitForExpectations(timeout: timeout, handler: nil)
+
+        // Then
+        XCTAssertNotNil(response, "response should not be nil")
+        XCTAssertTrue(request.isCancelled)
+        XCTAssertTrue((request.task == nil) || (request.task?.state == .canceling || request.task?.state == .completed))
+        guard let error = request.error?.asAFError, case .explicitlyCancelled = error else {
+            XCTFail("Request should have an .explicitlyCancelled error.")
+            return
+        }
+    }
+
     // MARK: Tests - Deinitialization
 
     func testReleasingManagerWithPendingRequestDeinitializesSuccessfully() {
         // Given
-        var manager: SessionManager? = SessionManager()
-        manager?.startRequestsImmediately = false
+        let monitor = ClosureEventMonitor()
+        let expectation = self.expectation(description: "Request created")
+        monitor.requestDidCreateTask = { (_, _) in expectation.fulfill() }
+        var manager: Session? = Session(startRequestsImmediately: false, eventMonitors: [monitor])
 
         let url = URL(string: "https://httpbin.org/get")!
         let urlRequest = URLRequest(url: url)
@@ -298,27 +416,28 @@ class SessionManagerTestCase: BaseTestCase {
         let request = manager?.request(urlRequest)
         manager = nil
 
+        waitForExpectations(timeout: timeout, handler: nil)
+
         // Then
-        XCTAssertTrue(request?.task?.state == .suspended, "request task state should be '.Suspended'")
+        XCTAssertEqual(request?.task?.state, .suspended)
         XCTAssertNil(manager, "manager should be nil")
     }
 
     func testReleasingManagerWithPendingCanceledRequestDeinitializesSuccessfully() {
         // Given
-        var manager: SessionManager? = SessionManager()
-        manager!.startRequestsImmediately = false
+        var manager: Session? = Session(startRequestsImmediately: false)
 
         let url = URL(string: "https://httpbin.org/get")!
         let urlRequest = URLRequest(url: url)
 
         // When
-        let request = manager!.request(urlRequest)
-        request.cancel()
+        let request = manager?.request(urlRequest)
+        request?.cancel()
         manager = nil
 
         // Then
-        let state = request.task?.state
-        XCTAssertTrue(state == .canceling || state == .completed, "state should be .Canceling or .Completed")
+        let state = request?.state
+        XCTAssertTrue(state == .cancelled, "state should be .cancelled")
         XCTAssertNil(manager, "manager should be nil")
     }
 
@@ -326,10 +445,10 @@ class SessionManagerTestCase: BaseTestCase {
 
     func testThatDataRequestWithInvalidURLStringThrowsResponseHandlerError() {
         // Given
-        let sessionManager = SessionManager()
+        let sessionManager = Session()
         let expectation = self.expectation(description: "Request should fail with error")
 
-        var response: DefaultDataResponse?
+        var response: DataResponse<Data?>?
 
         // When
         sessionManager.request("https://httpbin.org/get/äëïöü").response { resp in
@@ -342,11 +461,10 @@ class SessionManagerTestCase: BaseTestCase {
         // Then
         XCTAssertNil(response?.request)
         XCTAssertNil(response?.response)
-        XCTAssertNotNil(response?.data)
-        XCTAssertEqual(response?.data?.count, 0)
+        XCTAssertNil(response?.data)
         XCTAssertNotNil(response?.error)
 
-        if let error = response?.error as? AFError {
+        if let error = response?.error?.asAFError {
             XCTAssertTrue(error.isInvalidURLError)
             XCTAssertEqual(error.urlConvertible as? String, "https://httpbin.org/get/äëïöü")
         } else {
@@ -356,10 +474,10 @@ class SessionManagerTestCase: BaseTestCase {
 
     func testThatDownloadRequestWithInvalidURLStringThrowsResponseHandlerError() {
         // Given
-        let sessionManager = SessionManager()
+        let sessionManager = Session()
         let expectation = self.expectation(description: "Download should fail with error")
 
-        var response: DefaultDownloadResponse?
+        var response: DownloadResponse<URL?>?
 
         // When
         sessionManager.download("https://httpbin.org/get/äëïöü").response { resp in
@@ -372,12 +490,11 @@ class SessionManagerTestCase: BaseTestCase {
         // Then
         XCTAssertNil(response?.request)
         XCTAssertNil(response?.response)
-        XCTAssertNil(response?.temporaryURL)
-        XCTAssertNil(response?.destinationURL)
+        XCTAssertNil(response?.fileURL)
         XCTAssertNil(response?.resumeData)
         XCTAssertNotNil(response?.error)
 
-        if let error = response?.error as? AFError {
+        if let error = response?.error?.asAFError {
             XCTAssertTrue(error.isInvalidURLError)
             XCTAssertEqual(error.urlConvertible as? String, "https://httpbin.org/get/äëïöü")
         } else {
@@ -387,10 +504,10 @@ class SessionManagerTestCase: BaseTestCase {
 
     func testThatUploadDataRequestWithInvalidURLStringThrowsResponseHandlerError() {
         // Given
-        let sessionManager = SessionManager()
+        let sessionManager = Session()
         let expectation = self.expectation(description: "Upload should fail with error")
 
-        var response: DefaultDataResponse?
+        var response: DataResponse<Data?>?
 
         // When
         sessionManager.upload(Data(), to: "https://httpbin.org/get/äëïöü").response { resp in
@@ -403,11 +520,10 @@ class SessionManagerTestCase: BaseTestCase {
         // Then
         XCTAssertNil(response?.request)
         XCTAssertNil(response?.response)
-        XCTAssertNotNil(response?.data)
-        XCTAssertEqual(response?.data?.count, 0)
+        XCTAssertNil(response?.data)
         XCTAssertNotNil(response?.error)
 
-        if let error = response?.error as? AFError {
+        if let error = response?.error?.asAFError {
             XCTAssertTrue(error.isInvalidURLError)
             XCTAssertEqual(error.urlConvertible as? String, "https://httpbin.org/get/äëïöü")
         } else {
@@ -417,10 +533,10 @@ class SessionManagerTestCase: BaseTestCase {
 
     func testThatUploadFileRequestWithInvalidURLStringThrowsResponseHandlerError() {
         // Given
-        let sessionManager = SessionManager()
+        let sessionManager = Session()
         let expectation = self.expectation(description: "Upload should fail with error")
 
-        var response: DefaultDataResponse?
+        var response: DataResponse<Data?>?
 
         // When
         sessionManager.upload(URL(fileURLWithPath: "/invalid"), to: "https://httpbin.org/get/äëïöü").response { resp in
@@ -433,11 +549,10 @@ class SessionManagerTestCase: BaseTestCase {
         // Then
         XCTAssertNil(response?.request)
         XCTAssertNil(response?.response)
-        XCTAssertNotNil(response?.data)
-        XCTAssertEqual(response?.data?.count, 0)
+        XCTAssertNil(response?.data)
         XCTAssertNotNil(response?.error)
 
-        if let error = response?.error as? AFError {
+        if let error = response?.error?.asAFError {
             XCTAssertTrue(error.isInvalidURLError)
             XCTAssertEqual(error.urlConvertible as? String, "https://httpbin.org/get/äëïöü")
         } else {
@@ -447,10 +562,10 @@ class SessionManagerTestCase: BaseTestCase {
 
     func testThatUploadStreamRequestWithInvalidURLStringThrowsResponseHandlerError() {
         // Given
-        let sessionManager = SessionManager()
+        let sessionManager = Session()
         let expectation = self.expectation(description: "Upload should fail with error")
 
-        var response: DefaultDataResponse?
+        var response: DataResponse<Data?>?
 
         // When
         sessionManager.upload(InputStream(data: Data()), to: "https://httpbin.org/get/äëïöü").response { resp in
@@ -463,11 +578,10 @@ class SessionManagerTestCase: BaseTestCase {
         // Then
         XCTAssertNil(response?.request)
         XCTAssertNil(response?.response)
-        XCTAssertNotNil(response?.data)
-        XCTAssertEqual(response?.data?.count, 0)
+        XCTAssertNil(response?.data)
         XCTAssertNotNil(response?.error)
 
-        if let error = response?.error as? AFError {
+        if let error = response?.error?.asAFError {
             XCTAssertTrue(error.isInvalidURLError)
             XCTAssertEqual(error.urlConvertible as? String, "https://httpbin.org/get/äëïöü")
         } else {
@@ -480,13 +594,15 @@ class SessionManagerTestCase: BaseTestCase {
     func testThatSessionManagerCallsRequestAdapterWhenCreatingDataRequest() {
         // Given
         let adapter = HTTPMethodAdapter(method: .post)
-
-        let sessionManager = SessionManager()
-        sessionManager.adapter = adapter
-        sessionManager.startRequestsImmediately = false
+        let monitor = ClosureEventMonitor()
+        let expectation = self.expectation(description: "Request created")
+        monitor.requestDidCreateTask = { (_, _) in expectation.fulfill() }
+        let sessionManager = Session(startRequestsImmediately: false, adapter: adapter, eventMonitors: [monitor])
 
         // When
         let request = sessionManager.request("https://httpbin.org/get")
+
+        waitForExpectations(timeout: timeout, handler: nil)
 
         // Then
         XCTAssertEqual(request.task?.originalRequest?.httpMethod, adapter.method.rawValue)
@@ -495,14 +611,15 @@ class SessionManagerTestCase: BaseTestCase {
     func testThatSessionManagerCallsRequestAdapterWhenCreatingDownloadRequest() {
         // Given
         let adapter = HTTPMethodAdapter(method: .post)
-
-        let sessionManager = SessionManager()
-        sessionManager.adapter = adapter
-        sessionManager.startRequestsImmediately = false
+        let monitor = ClosureEventMonitor()
+        let expectation = self.expectation(description: "Request created")
+        monitor.requestDidCreateTask = { (_, _) in expectation.fulfill() }
+        let sessionManager = Session(startRequestsImmediately: false, adapter: adapter, eventMonitors: [monitor])
 
         // When
-        let destination = DownloadRequest.suggestedDownloadDestination()
-        let request = sessionManager.download("https://httpbin.org/get", to: destination)
+        let request = sessionManager.download("https://httpbin.org/get")
+
+        waitForExpectations(timeout: timeout, handler: nil)
 
         // Then
         XCTAssertEqual(request.task?.originalRequest?.httpMethod, adapter.method.rawValue)
@@ -512,12 +629,15 @@ class SessionManagerTestCase: BaseTestCase {
         // Given
         let adapter = HTTPMethodAdapter(method: .get)
 
-        let sessionManager = SessionManager()
-        sessionManager.adapter = adapter
-        sessionManager.startRequestsImmediately = false
+        let monitor = ClosureEventMonitor()
+        let expectation = self.expectation(description: "Request created")
+        monitor.requestDidCreateTask = { (_, _) in expectation.fulfill() }
+        let sessionManager = Session(startRequestsImmediately: false, adapter: adapter, eventMonitors: [monitor])
 
         // When
-        let request = sessionManager.upload("data".data(using: .utf8)!, to: "https://httpbin.org/post")
+        let request = sessionManager.upload(Data("data".utf8), to: "https://httpbin.org/post")
+
+        waitForExpectations(timeout: timeout, handler: nil)
 
         // Then
         XCTAssertEqual(request.task?.originalRequest?.httpMethod, adapter.method.rawValue)
@@ -527,13 +647,16 @@ class SessionManagerTestCase: BaseTestCase {
         // Given
         let adapter = HTTPMethodAdapter(method: .get)
 
-        let sessionManager = SessionManager()
-        sessionManager.adapter = adapter
-        sessionManager.startRequestsImmediately = false
+        let monitor = ClosureEventMonitor()
+        let expectation = self.expectation(description: "Request created")
+        monitor.requestDidCreateTask = { (_, _) in expectation.fulfill() }
+        let sessionManager = Session(startRequestsImmediately: false, adapter: adapter, eventMonitors: [monitor])
 
         // When
         let fileURL = URL(fileURLWithPath: "/path/to/some/file.txt")
         let request = sessionManager.upload(fileURL, to: "https://httpbin.org/post")
+
+        waitForExpectations(timeout: timeout, handler: nil)
 
         // Then
         XCTAssertEqual(request.task?.originalRequest?.httpMethod, adapter.method.rawValue)
@@ -543,13 +666,16 @@ class SessionManagerTestCase: BaseTestCase {
         // Given
         let adapter = HTTPMethodAdapter(method: .get)
 
-        let sessionManager = SessionManager()
-        sessionManager.adapter = adapter
-        sessionManager.startRequestsImmediately = false
+        let monitor = ClosureEventMonitor()
+        let expectation = self.expectation(description: "Request created")
+        monitor.requestDidCreateTask = { (_, _) in expectation.fulfill() }
+        let sessionManager = Session(startRequestsImmediately: false, adapter: adapter, eventMonitors: [monitor])
 
         // When
-        let inputStream = InputStream(data: "data".data(using: .utf8)!)
+        let inputStream = InputStream(data: Data("data".utf8))
         let request = sessionManager.upload(inputStream, to: "https://httpbin.org/post")
+
+        waitForExpectations(timeout: timeout, handler: nil)
 
         // Then
         XCTAssertEqual(request.task?.originalRequest?.httpMethod, adapter.method.rawValue)
@@ -559,15 +685,18 @@ class SessionManagerTestCase: BaseTestCase {
         // Given
         let adapter = HTTPMethodAdapter(method: .post, throwsError: true)
 
-        let sessionManager = SessionManager()
-        sessionManager.adapter = adapter
-        sessionManager.startRequestsImmediately = false
+        let monitor = ClosureEventMonitor()
+        let expectation = self.expectation(description: "Request created")
+        monitor.requestDidFailToAdaptURLRequestWithError = { (_, _, _) in expectation.fulfill() }
+        let sessionManager = Session(startRequestsImmediately: false, adapter: adapter, eventMonitors: [monitor])
 
         // When
         let request = sessionManager.request("https://httpbin.org/get")
 
+        waitForExpectations(timeout: timeout, handler: nil)
+
         // Then
-        if let error = request.delegate.error as? AFError {
+        if let error = request.error?.asAFError {
             XCTAssertTrue(error.isInvalidURLError)
             XCTAssertEqual(error.urlConvertible as? String, "")
         } else {
@@ -581,9 +710,7 @@ class SessionManagerTestCase: BaseTestCase {
         // Given
         let handler = RequestHandler()
 
-        let sessionManager = SessionManager()
-        sessionManager.adapter = handler
-        sessionManager.retrier = handler
+        let sessionManager = Session(adapter: handler, retrier: handler)
 
         let expectation = self.expectation(description: "request should eventually fail")
         var response: DataResponse<Any>?
@@ -603,7 +730,7 @@ class SessionManagerTestCase: BaseTestCase {
         XCTAssertEqual(handler.retryCount, 2)
         XCTAssertEqual(request.retryCount, 1)
         XCTAssertEqual(response?.result.isSuccess, false)
-        XCTAssertTrue(sessionManager.delegate.requests.isEmpty)
+        XCTAssertTrue(sessionManager.requestTaskMap.isEmpty)
     }
 
     func testThatSessionManagerCallsRequestRetrierWhenRequestInitiallyEncountersAdaptError() {
@@ -613,9 +740,7 @@ class SessionManagerTestCase: BaseTestCase {
         handler.throwsErrorOnSecondAdapt = true
         handler.shouldApplyAuthorizationHeader = true
 
-        let sessionManager = SessionManager()
-        sessionManager.adapter = handler
-        sessionManager.retrier = handler
+        let sessionManager = Session(adapter: handler, retrier: handler)
 
         let expectation = self.expectation(description: "request should eventually fail")
         var response: DataResponse<Any>?
@@ -634,9 +759,7 @@ class SessionManagerTestCase: BaseTestCase {
         XCTAssertEqual(handler.adaptedCount, 2)
         XCTAssertEqual(handler.retryCount, 1)
         XCTAssertEqual(response?.result.isSuccess, true)
-        XCTAssertTrue(sessionManager.delegate.requests.isEmpty)
-
-        handler.retryErrors.forEach { XCTAssertFalse($0 is AdaptError) }
+        XCTAssertTrue(sessionManager.requestTaskMap.isEmpty)
     }
 
     func testThatSessionManagerCallsRequestRetrierWhenDownloadInitiallyEncountersAdaptError() {
@@ -646,14 +769,12 @@ class SessionManagerTestCase: BaseTestCase {
         handler.throwsErrorOnSecondAdapt = true
         handler.shouldApplyAuthorizationHeader = true
 
-        let sessionManager = SessionManager()
-        sessionManager.adapter = handler
-        sessionManager.retrier = handler
+        let sessionManager = Session(adapter: handler, retrier: handler)
 
         let expectation = self.expectation(description: "request should eventually fail")
         var response: DownloadResponse<Any>?
 
-        let destination: DownloadRequest.DownloadFileDestination = { _, _ in
+        let destination: DownloadRequest.Destination = { _, _ in
             let fileURL = self.testDirectoryURL.appendingPathComponent("test-output.json")
             return (fileURL, [.removePreviousFile])
         }
@@ -672,23 +793,19 @@ class SessionManagerTestCase: BaseTestCase {
         XCTAssertEqual(handler.adaptedCount, 2)
         XCTAssertEqual(handler.retryCount, 1)
         XCTAssertEqual(response?.result.isSuccess, true)
-        XCTAssertTrue(sessionManager.delegate.requests.isEmpty)
-
-        handler.retryErrors.forEach { XCTAssertFalse($0 is AdaptError) }
+        XCTAssertTrue(sessionManager.requestTaskMap.isEmpty)
     }
 
     func testThatSessionManagerCallsRequestRetrierWhenUploadInitiallyEncountersAdaptError() {
         // Given
         let handler = UploadHandler()
 
-        let sessionManager = SessionManager()
-        sessionManager.adapter = handler
-        sessionManager.retrier = handler
+        let sessionManager = Session(adapter: handler, retrier: handler)
 
         let expectation = self.expectation(description: "request should eventually fail")
         var response: DataResponse<Any>?
 
-        let uploadData = "upload data".data(using: .utf8, allowLossyConversion: false)!
+        let uploadData = Data("upload data".utf8)
 
         // When
         sessionManager.upload(uploadData, to: "https://httpbin.org/post")
@@ -704,9 +821,7 @@ class SessionManagerTestCase: BaseTestCase {
         XCTAssertEqual(handler.adaptedCount, 2)
         XCTAssertEqual(handler.retryCount, 1)
         XCTAssertEqual(response?.result.isSuccess, true)
-        XCTAssertTrue(sessionManager.delegate.requests.isEmpty)
-
-        handler.retryErrors.forEach { XCTAssertFalse($0 is AdaptError) }
+        XCTAssertTrue(sessionManager.requestTaskMap.isEmpty)
     }
 
     func testThatSessionManagerCallsAdapterWhenRequestIsRetried() {
@@ -714,11 +829,9 @@ class SessionManagerTestCase: BaseTestCase {
         let handler = RequestHandler()
         handler.shouldApplyAuthorizationHeader = true
 
-        let sessionManager = SessionManager()
-        sessionManager.adapter = handler
-        sessionManager.retrier = handler
+        let sessionManager = Session(adapter: handler, retrier: handler)
 
-        let expectation = self.expectation(description: "request should eventually fail")
+        let expectation = self.expectation(description: "request should eventually succeed")
         var response: DataResponse<Any>?
 
         // When
@@ -736,17 +849,15 @@ class SessionManagerTestCase: BaseTestCase {
         XCTAssertEqual(handler.retryCount, 1)
         XCTAssertEqual(request.retryCount, 1)
         XCTAssertEqual(response?.result.isSuccess, true)
-        XCTAssertTrue(sessionManager.delegate.requests.isEmpty)
+        XCTAssertTrue(sessionManager.requestTaskMap.isEmpty)
     }
-
+    // TODO: Confirm retry logic.
     func testThatRequestAdapterErrorThrowsResponseHandlerErrorWhenRequestIsRetried() {
         // Given
         let handler = RequestHandler()
         handler.throwsErrorOnSecondAdapt = true
 
-        let sessionManager = SessionManager()
-        sessionManager.adapter = handler
-        sessionManager.retrier = handler
+        let sessionManager = Session(adapter: handler, retrier: handler)
 
         let expectation = self.expectation(description: "request should eventually fail")
         var response: DataResponse<Any>?
@@ -763,12 +874,12 @@ class SessionManagerTestCase: BaseTestCase {
 
         // Then
         XCTAssertEqual(handler.adaptedCount, 1)
-        XCTAssertEqual(handler.retryCount, 1)
-        XCTAssertEqual(request.retryCount, 0)
+        XCTAssertEqual(handler.retryCount, 2)
+        XCTAssertEqual(request.retryCount, 1)
         XCTAssertEqual(response?.result.isSuccess, false)
-        XCTAssertTrue(sessionManager.delegate.requests.isEmpty)
+        XCTAssertTrue(sessionManager.requestTaskMap.isEmpty)
 
-        if let error = response?.result.error as? AFError {
+        if let error = response?.result.error?.asAFError {
             XCTAssertTrue(error.isInvalidURLError)
             XCTAssertEqual(error.urlConvertible as? String, "")
         } else {
@@ -802,7 +913,7 @@ class SessionManagerConfigurationHeadersTestCase: BaseTestCase {
 
     private func executeAuthorizationHeaderTest(for type: ConfigurationType) {
         // Given
-        let manager: SessionManager = {
+        let manager: Session = {
             let configuration: URLSessionConfiguration = {
                 let configuration: URLSessionConfiguration
 
@@ -816,14 +927,14 @@ class SessionManagerConfigurationHeadersTestCase: BaseTestCase {
                     configuration = .background(withIdentifier: identifier)
                 }
 
-                var headers = SessionManager.defaultHTTPHeaders
+                var headers = HTTPHeaders.default
                 headers["Authorization"] = "Bearer 123456"
-                configuration.httpAdditionalHeaders = headers
+                configuration.httpHeaders = headers
 
                 return configuration
             }()
 
-            return SessionManager(configuration: configuration)
+            return Session(configuration: configuration)
         }()
 
         let expectation = self.expectation(description: "request should complete successfully")
